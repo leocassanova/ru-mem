@@ -1,0 +1,19 @@
+{
+  "name": "open-mem",
+  "version": "0.14.2",
+  "description": "Persistent memory for OpenCode (Rust daemon + V2 shim)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

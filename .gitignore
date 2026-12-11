@@ -1,0 +1,5 @@
+/target/
+graphify-out/
+plugin/node_modules/
+plugin/package-lock.json
+.open-mem/
