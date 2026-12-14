@@ -1,8 +1,9 @@
 // open-mem (Rust) - Hand-rolled loopback HTTP/1.1 API for daemon + V2 shim.
 // Routes: /v1/health /v1/ingest /v1/process /v1/context /v1/tools/{name}
-//         /v1/compress-with-context /v1/memory/* /v1/config/effective
+//         /v1/compress-with-context /v1/platform/event /v1/memory/* /v1/config/effective
 //         /v1/maintenance/folder-context/{dry-run,clean,rebuild,purge}
 use crate::engine::DefaultMemoryEngine;
+use crate::platform::PlatformIngestionRuntime;
 use crate::tools;
 use crate::types::{ObservationType, SearchQuery};
 use anyhow::Result;
@@ -102,6 +103,11 @@ async fn route(eng: &Arc<DefaultMemoryEngine>, method: &str, path: &str, q: &std
             Ok(None) => (200, js, j(json!({"observation": null}))),
             Err(e) => (500, js, j(json!({"error": e.to_string()}))),
         };
+    }
+    if path == "/v1/platform/event" && method == "POST" {
+        // OpenCode-only: body is {eventType, payload, output} in V2 hook shape.
+        let rt = PlatformIngestionRuntime::new(eng);
+        return match rt.ingest_raw(body) { Ok(b) => (200, js, j(json!({"ok":true,"ingested":b}))), Err(e) => (500, js, j(json!({"error":e.to_string()}))) };
     }
     if let Some(name) = path.strip_prefix("/v1/tools/") {
         if method == "POST" {

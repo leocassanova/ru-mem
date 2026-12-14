@@ -304,6 +304,69 @@ pub struct ParsedRelation {
     pub relationship: String,
 }
 
+/// Observation data used as input for entity extraction. Mirrors
+/// `EntityExtractionObservation` in src/ai/prompts.ts.
+#[derive(Debug, Clone)]
+pub struct EntityExtractionObservation {
+    pub title: String,
+    pub typ: String,
+    pub narrative: String,
+    pub facts: Vec<String>,
+    pub concepts: Vec<String>,
+    pub files_read: Vec<String>,
+    pub files_modified: Vec<String>,
+}
+
+/// Build the entity-extraction prompt. Default vocabularies mirror upstream
+/// (mode-specific entity/relationship types are a K2 modes item, not ported yet).
+pub fn build_reranking_prompt(query: &str, candidates: &[(&str, &str)]) -> String {
+    let candidate_list: Vec<String> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (title, narrative))| {
+            format!("  <candidate index=\"{i}\"><title>{}</title><narrative>{}</narrative></candidate>", title, narrative)
+        })
+        .collect();
+    format!(
+        "<rerank_request>\n<query>{}</query>\n<candidates>\n{}\n</candidates>\n<instructions>Reorder the candidates by relevance to the query. Return indices from most to least relevant.\n\nRespond with EXACTLY this XML format:\n<reranked>\n  <index>3</index>\n  <index>1</index>\n  <index>0</index>\n</reranked>\n</instructions>\n</rerank_request>",
+        query,
+        candidate_list.join("\n")
+    )
+}
+
+pub fn parse_reranking_response(response: &str) -> Option<Vec<usize>> {
+    let block = extract_tag(response, "reranked");
+    if block.is_empty() {
+        return None;
+    }
+    let raw_indices = extract_all_tags(&block, "index");
+    if raw_indices.is_empty() {
+        return None;
+    }
+    let mut indices = Vec::new();
+    for raw in raw_indices {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            indices.push(parsed);
+        } else {
+            return None;
+        }
+    }
+    Some(indices)
+}
+pub fn build_entity_extraction_prompt(obs: &EntityExtractionObservation) -> String {
+    let mut all_files = obs.files_read.clone();
+    all_files.extend(obs.files_modified.iter().cloned());
+    format!(
+        "<entity_extraction>\n<observation>\n  <title>{}</title>\n  <type>{}</type>\n  <narrative>{}</narrative>\n  <facts>{}</facts>\n  <files>{}</files>\n  <concepts>{}</concepts>\n</observation>\n<instructions>\nExtract entities and relationships from this observation.\n\nEntity types: technology, library, pattern, concept, file, person, project, other\nRelationship types: uses, depends_on, implements, extends, related_to, replaces, configures\n\nExtract entities that are clearly mentioned or strongly implied. For example, \"React hooks\" implies a relationship between React and hooks. Do not extract speculative relationships.\nRespond with EXACTLY this XML format:\n<extraction>\n  <entities>\n    <entity><name>React</name><type>library</type></entity>\n    <entity><name>useState</name><type>pattern</type></entity>\n  </entities>\n  <relations>\n    <relation><source>React</source><relationship>uses</relationship><target>useState</target></relation>\n  </relations>\n</extraction>\n</instructions>\n</entity_extraction>",
+        obs.title,
+        obs.typ,
+        obs.narrative,
+        obs.facts.join("\n"),
+        all_files.join("\n"),
+        obs.concepts.join(", "),
+    )
+}
+
 pub fn parse_entity_extraction_response(
     response: &str,
 ) -> Option<(Vec<ParsedEntity>, Vec<ParsedRelation>)> {
@@ -366,5 +429,56 @@ mod tests {
         assert_eq!(p.title, "Fix crash");
         assert_eq!(p.importance, Some(4));
         assert_eq!(p.facts, vec!["one".to_string()]);
+    }
+
+    #[test]
+    fn builds_entity_extraction_prompt() {
+        let obs = EntityExtractionObservation {
+            title: "Use React hooks".into(),
+            typ: "feature".into(),
+            narrative: "React hooks changed state handling.".into(),
+            facts: vec!["useState replaced class state".into()],
+            concepts: vec!["react".into(), "hooks".into()],
+            files_read: vec!["src/a.tsx".into()],
+            files_modified: vec!["src/b.tsx".into()],
+        };
+        let prompt = build_entity_extraction_prompt(&obs);
+        assert!(prompt.contains("<title>Use React hooks</title>"));
+        assert!(prompt.contains("<type>feature</type>"));
+        assert!(prompt.contains("<narrative>React hooks changed state handling.</narrative>"));
+        assert!(prompt.contains("<facts>useState replaced class state</facts>"));
+        assert!(prompt.contains("<files>src/a.tsx\nsrc/b.tsx</files>"));
+        assert!(prompt.contains("<concepts>react, hooks</concepts>"));
+        assert!(prompt.contains("technology, library, pattern, concept, file, person, project, other"));
+        assert!(prompt.contains("uses, depends_on, implements, extends, related_to, replaces, configures"));
+        assert!(prompt.contains("<extraction>"));
+        assert!(prompt.contains("Do not extract speculative relationships."));
+    }
+
+    #[test]
+    fn parses_entity_extraction() {
+        let xml = "<extraction><entities><entity><name>React</name><type>library</type></entity><entity><name>useState</name><type>garbage</type></entity><entity><name></name><type>concept</type></entity></entities><relations><relation><source>React</source><relationship>uses</relationship><target>useState</target></relation><relation><source>React</source><relationship>nope</relationship><target>useState</target></relation></relations></extraction>";
+        let (entities, relations) = parse_entity_extraction_response(xml).unwrap();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(entities[0].name, "React");
+        assert_eq!(entities[0].entity_type, "library");
+        assert_eq!(entities[1].entity_type, "other");
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].source_name, "React");
+        assert_eq!(relations[0].relationship, "uses");
+        assert_eq!(relations[0].target_name, "useState");
+        assert!(parse_entity_extraction_response("no xml here").is_none());
+    }
+
+    #[test]
+    fn reranking_prompt_and_parser() {
+        let prompt = build_reranking_prompt("find auth", &[("Login", "Auth flow"), ("Docs", "Readme")]);
+        assert!(prompt.contains("<query>find auth</query>"));
+        assert!(prompt.contains("<title>Login</title>"));
+
+        let resp = "<reranked><index>1</index><index>0</index></reranked>";
+        let indices = parse_reranking_response(resp).unwrap();
+        assert_eq!(indices, vec![1, 0]);
+        assert!(parse_reranking_response("bad").is_none());
     }
 }

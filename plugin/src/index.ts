@@ -2,17 +2,26 @@
 // V2 API verified against https://opencode.ai/docs/build/plugins/server
 // - Plugin.define({id, async setup(ctx)})
 // - ctx.tool.hook("execute.after", event)  event.status/result/tool
+// - ctx.session.hook("prompt", event)      event.sessionID + event.prompt (user admission)
 // - ctx.session.hook("context", event)     event.system.push({type:"text",text})
 // - ctx.session.hook("compaction", event)  event.result = {summary}
 // - ctx.tool.transform(editor)             editor.namespace/add({name,description,input,execute})
 // - ctx.event.subscribe({signal})          async iterable
 // - ctx.experimental.generate.text({model:{providerID,id},prompt})
 // - ctx.location.project.canonical / ctx.location.directory
+// Capture ingest goes through POST /v1/platform/event (platform.rs
+// normalizer); AI-compression path still posts /v1/compress-with-context.
 import { Plugin as PluginMod } from "@opencode/plugin";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  extractText,
+  promptChatEnvelope,
+  sessionEventEnvelope,
+  toolExecuteAfterEnvelope,
+} from "./platform-events.ts";
 
 const BASE = process.env.OPEN_MEM_DAEMON_URL || "http://127.0.0.1:3738";
 
@@ -46,12 +55,10 @@ async function getContext(mode: string): Promise<string> {
     if (!r.ok) return ""; const j: any = await r.json(); return j.context || "";
   } catch { return ""; }
 }
-function extractText(result: any): string {
-  if (result == null) return "";
-  if (typeof result === "string") return result;
-  if (Array.isArray(result?.content)) return result.content.map((c: any) => typeof c === "string" ? c : (c.text ?? "")).join("\n");
-  if (typeof result?.output === "string") return result.output;
-  try { return JSON.stringify(result); } catch { return String(result); }
+/** Normalized platform-event ingest (daemon validates + dispatches). */
+async function postPlatformEvent(envelope: unknown) {
+  if (!envelope) return;
+  await post("/v1/platform/event", envelope);
 }
 
 // Compression prompt — mirrors crates/open-mem-core/src/prompts.rs
@@ -146,7 +153,13 @@ export default PluginMod.define({
           }
         } catch {}
       }
-      void post("/v1/ingest", { sessionId: event.sessionID || "default", toolName: tool, output: text, callId: event.id || "" });
+      void postPlatformEvent(toolExecuteAfterEnvelope(event));
+    });
+
+    // User prompt admissions -> chat.message observations (daemon enforces
+    // min-length + private-block redaction in persist_chat_message).
+    await ctx.session.hook("prompt", async (event: any) => {
+      void postPlatformEvent(promptChatEnvelope(event.sessionID, event.prompt));
     });
 
     await ctx.session.hook("context", async (event: any) => {
@@ -181,10 +194,17 @@ export default PluginMod.define({
     const controller = new AbortController();
     void (async () => {
       try {
-        for await (const event of ctx.event.subscribe({ types: ["session.idle"], signal: controller.signal })) {
+        for await (const event of ctx.event.subscribe({ types: ["session.created", "session.idle"], signal: controller.signal })) {
+          const envelope = sessionEventEnvelope(event);
+          if (!envelope) continue;
           const sid = (event as any)?.data?.sessionID || (event as any)?.sessionID || "default";
-          await post("/v1/process", { sessionId: sid });
-          await post("/v1/maintenance/folder-context/rebuild", {});
+          void postPlatformEvent(envelope);
+          // Idle additionally drains the compression queue + rebuilds
+          // folder context (daemon IdleFlush only marks idle state).
+          if ((event as any)?.type === "session.idle") {
+            await post("/v1/process", { sessionId: sid });
+            await post("/v1/maintenance/folder-context/rebuild", {});
+          }
         }
       } catch {}
     })();

@@ -29,13 +29,34 @@ async fn main() -> anyhow::Result<()> {
         "doctor" => {
             let cfg = resolve_config(&project);
             let errs = validate_config(&cfg);
-            println!("provider={} model={}", cfg.provider, cfg.model);
-            println!("dbPath={} daemon={}:{}", cfg.db_path, cfg.daemon_host, cfg.daemon_port);
-            if !errs.is_empty() { for e in &errs { println!("ERROR: {e}"); } std::process::exit(2); }
+            println!("== open-mem doctor ==");
+            println!("provider: {} (model: {})", cfg.provider, cfg.model);
+            let has_key = cfg.api_key_for_provider().is_some();
+            println!("api_key configured: {}", if has_key { "yes" } else { "no (warning: AI features will fallback)" });
+            println!("dbPath: {}", cfg.db_path);
+            println!("daemon: {}:{}", cfg.daemon_host, cfg.daemon_port);
+            if !errs.is_empty() {
+                for e in &errs {
+                    println!("ERROR: {e}");
+                }
+                std::process::exit(2);
+            }
             let db_path = ensure_db_directory(&cfg, &project);
-            let db = create_database(&db_path)?; db.migrate()?;
-            println!("database={} integrity={}", db_path.display(), db.integrity_check()?);
-            db.checkpoint_wal()?; println!("doctor: ok");
+            let db = create_database(&db_path)?;
+            db.migrate()?;
+            println!("database path: {}", db_path.display());
+            println!("database integrity: {}", db.integrity_check()?);
+            db.checkpoint_wal()?;
+
+            // Check daemon liveness
+            let client = reqwest::Client::new();
+            let health_url = format!("http://{}:{}/v1/health", cfg.daemon_host, cfg.daemon_port);
+            let daemon_status = match tokio::time::timeout(std::time::Duration::from_secs(1), client.get(&health_url).send()).await {
+                Ok(Ok(resp)) if resp.status().is_success() => "running (healthy)",
+                _ => "not running or unresponsive",
+            };
+            println!("daemon status: {}", daemon_status);
+            println!("doctor: ok");
         }
         "maintenance" => {
             let cfg = resolve_config(&project);

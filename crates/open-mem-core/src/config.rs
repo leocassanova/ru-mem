@@ -79,8 +79,16 @@ pub struct OpenMemConfig {
     pub entity_extraction_enabled: bool,
     #[serde(rename = "conflictDetectionEnabled")]
     pub conflict_detection_enabled: bool,
+    #[serde(rename = "conflictResolutionEnabled", default)]
+    pub conflict_resolution_enabled: bool,
+    #[serde(rename = "conflictSimilarityBandLow", default = "default_conflict_band_low")]
+    pub conflict_similarity_band_low: f64,
+    #[serde(rename = "conflictSimilarityBandHigh", default = "default_conflict_band_high")]
+    pub conflict_similarity_band_high: f64,
     #[serde(rename = "mode", default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(rename = "fallbackProviders", default, skip_serializing_if = "Option::is_none")]
+    pub fallback_providers: Option<Vec<String>>,
     // HTTP transport (daemon API) — not part of the TS config surface.
     #[serde(default = "default_daemon_port")]
     pub daemon_port: u16,
@@ -93,6 +101,12 @@ fn default_daemon_port() -> u16 {
 }
 fn default_daemon_host() -> String {
     "127.0.0.1".to_string()
+}
+fn default_conflict_band_low() -> f64 {
+    0.7
+}
+fn default_conflict_band_high() -> f64 {
+    0.92
 }
 
 impl Default for OpenMemConfig {
@@ -134,7 +148,11 @@ impl Default for OpenMemConfig {
             embedding_enabled: false,
             entity_extraction_enabled: false,
             conflict_detection_enabled: false,
+            conflict_resolution_enabled: false,
+            conflict_similarity_band_low: default_conflict_band_low(),
+            conflict_similarity_band_high: default_conflict_band_high(),
             mode: None,
+            fallback_providers: None,
             daemon_port: default_daemon_port(),
             daemon_host: default_daemon_host(),
         }
@@ -275,10 +293,35 @@ pub fn load_from_env() -> HashMap<String, serde_json::Value> {
     put_int!("maxObservations", "OPEN_MEM_MAX_OBSERVATIONS");
     put_bool_false!("contextShowLastSummary", "OPEN_MEM_CONTEXT_SHOW_LAST_SUMMARY");
     put_str!("mode", "OPEN_MEM_MODE");
+    if let Some(v) = env_var("OPEN_MEM_FALLBACK_PROVIDERS") {
+        let list: Vec<serde_json::Value> = v
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::Value::String(s.to_string()))
+            .collect();
+        env.insert("fallbackProviders".into(), serde_json::Value::Array(list));
+    }
     put_int!("dashboardPort", "OPEN_MEM_DASHBOARD_PORT");
     put_str!("embeddingProvider", "OPEN_MEM_EMBEDDING_PROVIDER");
     put_str!("embeddingModel", "OPEN_MEM_EMBEDDING_MODEL");
     put_int!("embeddingDimensions", "OPEN_MEM_EMBEDDING_DIMENSIONS");
+    if env_var("OPEN_MEM_CONFLICT_RESOLUTION").as_deref() == Some("true") {
+        env.insert("conflictResolutionEnabled".to_string(), serde_json::json!(true));
+    }
+    macro_rules! put_float {
+        ($k:expr, $e:expr) => {
+            if let Some(v) = env_var($e) {
+                if let Ok(n) = v.parse::<f64>() {
+                    if n.is_finite() {
+                        env.insert($k.to_string(), serde_json::json!(n));
+                    }
+                }
+            }
+        };
+    }
+    put_float!("conflictSimilarityBandLow", "OPEN_MEM_CONFLICT_BAND_LOW");
+    put_float!("conflictSimilarityBandHigh", "OPEN_MEM_CONFLICT_BAND_HIGH");
     if env_var("OPEN_MEM_DAEMON_PORT").is_some() {
         put_int!("daemonPort", "OPEN_MEM_DAEMON_PORT");
     }
@@ -345,4 +388,48 @@ pub fn validate_config(cfg: &OpenMemConfig) -> Vec<String> {
         errors.push("batchSize must be positive".into());
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_resolution_defaults_off_with_bands() {
+        let cfg = OpenMemConfig::default();
+        assert!(!cfg.conflict_resolution_enabled);
+        assert_eq!(cfg.conflict_similarity_band_low, 0.7);
+        assert_eq!(cfg.conflict_similarity_band_high, 0.92);
+    }
+
+    #[test]
+    fn conflict_resolution_fields_roundtrip_via_json_names() {
+        let mut cfg = OpenMemConfig::default();
+        cfg.apply_patch(&serde_json::json!({
+            "conflictResolutionEnabled": true,
+            "conflictSimilarityBandLow": 0.65,
+            "conflictSimilarityBandHigh": 0.9
+        }));
+        assert!(cfg.conflict_resolution_enabled);
+        assert_eq!(cfg.conflict_similarity_band_low, 0.65);
+        assert_eq!(cfg.conflict_similarity_band_high, 0.9);
+    }
+
+    #[test]
+    fn fallback_providers_default_none() {
+        let cfg = OpenMemConfig::default();
+        assert!(cfg.fallback_providers.is_none());
+    }
+
+    #[test]
+    fn fallback_providers_roundtrip_via_patch() {
+        let mut cfg = OpenMemConfig::default();
+        cfg.apply_patch(&serde_json::json!({
+            "fallbackProviders": ["openai", "anthropic"]
+        }));
+        assert_eq!(
+            cfg.fallback_providers,
+            Some(vec!["openai".to_string(), "anthropic".to_string()])
+        );
+    }
 }

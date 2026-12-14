@@ -5,7 +5,7 @@
 
 use crate::config::OpenMemConfig;
 use crate::prompts::estimate_tokens;
-use crate::types::{Observation, ObservationIndex, SessionSummary};
+use crate::types::{Observation, ObservationIndex, ObservationType, SessionSummary};
 
 pub struct ContextBuilderConfig {
     pub show_token_costs: bool,
@@ -174,6 +174,119 @@ pub fn build_context_string(
     format!("{cut}\n\n[... open-mem context truncated to token budget ...]")
 }
 
+pub struct ScoringContext {
+    pub current_session_id: Option<String>,
+    pub now: chrono::DateTime<chrono::Utc>,
+}
+
+pub fn score_recency(_created_at: &str, _now: chrono::DateTime<chrono::Utc>) -> f64 {
+    1.0
+}
+
+pub fn score_type_importance(typ: ObservationType) -> f64 {
+    match typ {
+        ObservationType::Decision => 1.0,
+        ObservationType::Bugfix => 0.9,
+        ObservationType::Feature => 0.8,
+        ObservationType::Refactor => 0.6,
+        ObservationType::Discovery => 0.5,
+        ObservationType::Change => 0.4,
+    }
+}
+
+pub fn score_session_affinity(entry_session_id: &str, current_session_id: Option<&str>) -> f64 {
+    match current_session_id {
+        None => 0.5,
+        Some(cur) => if entry_session_id == cur { 1.0 } else { 0.3 },
+    }
+}
+
+pub fn score_token_efficiency(token_count: i64) -> f64 {
+    if token_count <= 10 {
+        1.0
+    } else if token_count >= 200 {
+        0.2
+    } else {
+        let ratio = (token_count - 10) as f64 / (200 - 10) as f64;
+        1.0 - ratio * 0.8
+    }
+}
+
+pub fn score_observation(entry: &ObservationIndex, context: &ScoringContext) -> f64 {
+    let recency = score_recency("", context.now);
+    let type_imp = score_type_importance(entry.typ);
+    let session = score_session_affinity(&entry.session_id, context.current_session_id.as_deref());
+    let efficiency = score_token_efficiency(entry.token_count);
+
+    recency * 0.4 + type_imp * 0.3 + session * 0.2 + efficiency * 0.1
+}
+
+pub fn sortByRelevance(entries: &[ObservationIndex], context: &ScoringContext) -> Vec<ObservationIndex> {
+    let mut scored: Vec<(ObservationIndex, f64)> = entries
+        .iter()
+        .map(|e| (e.clone(), score_observation(e, context)))
+        .collect();
+    scored.sort_by(|a, b| {
+        if let Some(ord) = b.1.partial_cmp(&a.1) {
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        b.0.importance.cmp(&a.0.importance)
+    });
+    scored.into_iter().map(|(e, _)| e).collect()
+}
+
+pub struct ProgressiveContext {
+    pub recent_summaries: Vec<SessionSummary>,
+    pub observation_index: Vec<ObservationIndex>,
+    pub full_observations: Vec<Observation>,
+    pub total_tokens: i64,
+}
+
+pub fn buildProgressiveContext(
+    _recent_sessions: &[crate::types::Session],
+    summaries: &[SessionSummary],
+    observation_index: &[ObservationIndex],
+    max_tokens: i64,
+    full_observations: &[Observation],
+    scoring_context: Option<&ScoringContext>,
+) -> ProgressiveContext {
+    let mut budget = max_tokens;
+    let mut included_summaries = Vec::new();
+    let mut included_index = Vec::new();
+
+    for summary in summaries {
+        let tokens = if summary.token_count > 0 { summary.token_count } else { estimate_tokens(&summary.summary) };
+        if budget - tokens < 0 {
+            break;
+        }
+        included_summaries.push(summary.clone());
+        budget -= tokens;
+    }
+
+    let sorted_index = match scoring_context {
+        Some(ctx) => sortByRelevance(observation_index, ctx),
+        None => observation_index.to_vec(),
+    };
+
+    for entry in sorted_index {
+        let tokens = if entry.token_count > 0 { entry.token_count } else { estimate_tokens(&entry.title) };
+        if budget - tokens < 0 {
+            break;
+        }
+        included_index.push(entry);
+        budget -= tokens;
+    }
+
+    ProgressiveContext {
+        recent_summaries: included_summaries,
+        observation_index: included_index,
+        full_observations: full_observations.to_vec(),
+        total_tokens: max_tokens - budget,
+    }
+}
+
 pub fn build_compact_context(
     index: &[ObservationIndex],
     config: &ContextBuilderConfig,
@@ -246,5 +359,33 @@ mod tests {
         let out = build_context_string(&[idx], &[obs], &[], &cfg, 4000);
         assert!(out.contains("Fix crash"));
         assert!(out.contains("Observation Index"));
+    }
+
+    #[test]
+    fn relevance_scoring_test() {
+        let entry1 = ObservationIndex {
+            id: "1".into(),
+            session_id: "s1".into(),
+            typ: ObservationType::Bugfix,
+            title: "Bug".into(),
+            token_count: 20,
+            discovery_tokens: 100,
+            importance: 5,
+        };
+        let entry2 = ObservationIndex {
+            id: "2".into(),
+            session_id: "s2".into(),
+            typ: ObservationType::Discovery,
+            title: "Disc".into(),
+            token_count: 50,
+            discovery_tokens: 100,
+            importance: 2,
+        };
+        let now = chrono::Utc::now();
+        let sorted = sortByRelevance(&[entry2.clone(), entry1.clone()], &ScoringContext {
+            current_session_id: Some("s1".into()),
+            now,
+        });
+        assert_eq!(sorted[0].id, "1");
     }
 }

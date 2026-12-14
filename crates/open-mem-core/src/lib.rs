@@ -1,20 +1,25 @@
 // =============================================================================
 // open-mem (Rust) — Core library
-// Public API: types, config, db, repos, search, ai, context, privacy, prompts, agents_md
+// Public API: types, config, db, repos, search, ai, context, privacy, prompts, agents_md, platform
 // =============================================================================
 
-pub mod agents_md;
+pub mod types;
 pub mod ai;
+pub mod errors;
+pub mod agents_md;
+pub mod advisory_lock;
 pub mod config;
 pub mod context;
 pub mod db;
 pub mod engine;
 pub mod http_api;
+pub mod platform;
 pub mod privacy;
 pub mod prompts;
 pub mod repos;
 pub mod search;
-pub mod types;
+pub mod modes;
+pub mod user_memory;
 pub mod tools;
 
 // Engine module with default implementation
@@ -30,4 +35,9 @@ pub use types::{
     SearchQuery, SearchResult, SearchExplain, TimelineEntry, RevisionDiff,
     ChangedField, AdapterStatus, ConfigAuditEvent, MaintenanceHistoryItem, ModeConfig,
     ObservationType,
+};
+pub use platform::{
+    builtin_platform_adapters, normalize_opencode_event, persist_chat_message,
+    OpenCodeAdapter, PlatformAdapter, PlatformAdapterDescriptor, PlatformIngestionRuntime,
+    NormalizedPlatformEvent, PlatformEventKind,
 };

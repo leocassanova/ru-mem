@@ -91,6 +91,19 @@ impl ObservationRepo {
         Ok(())
     }
 
+    pub fn delete_older_than(&self, days: i64) -> Result<usize> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "DELETE FROM observations
+             WHERE (created_at < datetime('now', '-' || ?1 || ' days') OR deleted_at IS NOT NULL)
+             AND session_id NOT IN (SELECT id FROM sessions WHERE status != 'completed')
+             RETURNING id",
+        )?;
+        let count = stmt.query_map(params![days], |r| r.get::<_, String>(0))?
+            .count();
+        Ok(count)
+    }
+
     pub fn get_by_id(&self, id: &str) -> Result<Option<Observation>> {
         let conn = self.db.lock()?;
         let sql = format!("SELECT {OBS_COLS} FROM observations WHERE id = ?1 AND superseded_by IS NULL AND deleted_at IS NULL");
@@ -305,15 +318,18 @@ impl ObservationRepo {
 
     pub fn find_similar(
         &self,
+        project_path: &str,
         embedding: &[f64],
         typ: ObservationType,
     ) -> Result<Vec<(String, f64)>> {
         let conn = self.db.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, embedding FROM observations
-             WHERE embedding IS NOT NULL AND type = ?1 AND superseded_by IS NULL AND deleted_at IS NULL",
+            "SELECT o.id, o.embedding FROM observations o
+             JOIN sessions s ON s.id = o.session_id
+             WHERE s.project_path = ?1 AND o.embedding IS NOT NULL AND o.type = ?2
+               AND o.superseded_by IS NULL AND o.deleted_at IS NULL",
         )?;
-        let rows = stmt.query_map(params![typ.as_str()], |row| {
+        let rows = stmt.query_map(params![project_path, typ.as_str()], |row| {
             Ok((row.get::<_, String>("id")?, row.get::<_, String>("embedding")?))
         })?;
         let mut out = Vec::new();
@@ -575,6 +591,19 @@ impl PendingRepo {
         Ok(())
     }
 
+    pub fn delete_completed_older_than(&self, days: i64) -> Result<usize> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "DELETE FROM pending_messages
+             WHERE status = 'completed'
+             AND created_at < datetime('now', '-' || ?1 || ' days')
+             RETURNING id",
+        )?;
+        let count = stmt.query_map(params![days], |r| r.get::<_, String>(0))?
+            .count();
+        Ok(count)
+    }
+
     pub fn count_pending(&self) -> Result<i64> {
         let conn = self.db.lock()?;
         let n: i64 = conn.query_row(
@@ -608,6 +637,90 @@ pub struct EntityRepo {
 impl EntityRepo {
     pub fn new(db: Arc<Database>) -> Self {
         Self { db }
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Result<Vec<Entity>> {
+        let conn = self.db.lock()?;
+        let match_expr = crate::search::fts_match_expression(name);
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.name, e.entity_type, e.first_seen_at, e.last_seen_at, e.mention_count FROM entities_fts JOIN entities e ON e._rowid = entities_fts.rowid WHERE entities_fts MATCH ?1 ORDER BY rank",
+        )?;
+        let rows = stmt.query_map(params![match_expr], |r| {
+            Ok(Entity {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                entity_type: r.get(2)?,
+                first_seen_at: r.get(3)?,
+                last_seen_at: r.get(4)?,
+                mention_count: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_relations_for(&self, entity_id: &str) -> Result<Vec<EntityRelation>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_entity_id, target_entity_id, relationship, observation_id, created_at FROM entity_relations WHERE source_entity_id = ?1 OR target_entity_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![entity_id], |r| {
+            Ok(EntityRelation {
+                id: r.get(0)?,
+                source_entity_id: r.get(1)?,
+                target_entity_id: r.get(2)?,
+                relationship: r.get(3)?,
+                observation_id: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn traverse_relations(&self, entity_id: &str, depth: i32) -> Result<std::collections::HashSet<String>> {
+        let max_depth = depth.min(2);
+        let max_visited = 100;
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = vec![(entity_id.to_string(), 0)];
+        visited.insert(entity_id.to_string());
+
+        while let Some((current_id, current_depth)) = queue.pop() {
+            if visited.len() >= max_visited || current_depth >= max_depth {
+                continue;
+            }
+            let relations = self.get_relations_for(&current_id)?;
+            for rel in relations {
+                let neighbor_id = if rel.source_entity_id == current_id {
+                    rel.target_entity_id
+                } else {
+                    rel.source_entity_id
+                };
+                if visited.insert(neighbor_id.clone()) {
+                    queue.push((neighbor_id, current_depth + 1));
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    pub fn get_observations_for_entity(&self, entity_id: &str) -> Result<Vec<String>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT observation_id FROM entity_observations WHERE entity_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![entity_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn upsert_entity(&self, name: &str, entity_type: &str) -> Result<String> {

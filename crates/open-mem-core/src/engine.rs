@@ -6,7 +6,7 @@ use crate::ai::AiClient;
 use crate::config::OpenMemConfig;
 use crate::context::{build_compact_context, build_context_string, ContextBuilderConfig};
 use crate::privacy::{redact_sensitive, strip_private_blocks};
-use crate::prompts::{estimate_tokens, parse_observation_response};
+use crate::prompts::{estimate_tokens, parse_observation_response, ConflictCandidate, ConflictEvaluation};
 use crate::repos::{ConfigAuditRepo, EntityRepo, MaintenanceHistoryRepo, ObservationRepo, PendingRepo, SessionRepo, SummaryRepo};
 use crate::search::SearchOrchestrator;
 use crate::types::*;
@@ -75,8 +75,9 @@ impl DefaultMemoryEngine {
             project_path: proj,
         }
     }
-    fn proj(&self) -> &str { &self.project_path }
+    pub fn proj(&self) -> &str { &self.project_path }
     fn now() -> String { chrono::Utc::now().to_rfc3339() }
+    pub fn now_pub() -> String { Self::now() }
 
     pub fn ingest(&self, session_id: &str, tool_name: &str, output: &str, call_id: &str) -> Result<()> {
         let lower = tool_name.to_lowercase();
@@ -122,9 +123,51 @@ impl DefaultMemoryEngine {
                 revision_of: None, deleted_at: None, superseded_by: None, superseded_at: None,
             };
             obs.token_count = estimate_tokens(&format!("{} {}", obs.title, obs.narrative));
+            // Dedup / conflict resolution (best-effort, mirrors queue/processor.ts):
+            // failure never blocks creation. Gate = embeddings active (upstream: embeddingModel).
+            let mut skip_duplicate = false;
+            let mut supersedes_id: Option<String> = None;
+            if self.config.embedding_enabled || self.config.embedding_provider.is_some() {
+                if let Ok(decision) = self.dedup_decision(&obs).await {
+                    match decision {
+                        DedupOutcome::Skip => { skip_duplicate = true; }
+                        DedupOutcome::Supersede(id) => { supersedes_id = Some(id); }
+                        DedupOutcome::Create => {}
+                    }
+                }
+            }
+            if skip_duplicate {
+                let _ = self.pending.mark_completed(&p.id);
+                processed += 1;
+                if !touched_sessions.contains(&p.session_id) { touched_sessions.push(p.session_id.clone()); }
+                continue;
+            }
             match self.observations.create(&obs) {
                 Ok(()) => {
                     self.search.embed_and_store(&obs.id, &format!("{} {} {}", obs.title, obs.narrative, obs.facts.join(" ")));
+                    if let Some(old_id) = &supersedes_id {
+                        if let Err(e) = self.observations.mark_superseded(old_id, &obs.id) {
+                            tracing::warn!("[open-mem] failed to supersede {old_id} with {}: {e}", obs.id);
+                        }
+                    }
+                    // Entity extraction (knowledge graph) — best-effort, mirrors
+                    // queue/processor.ts: failure must NOT block creation.
+                    if self.config.entity_extraction_enabled && self.ai.is_available() {
+                        let extraction_obs = crate::prompts::EntityExtractionObservation {
+                            title: obs.title.clone(),
+                            typ: obs.typ.to_string(),
+                            narrative: obs.narrative.clone(),
+                            facts: obs.facts.clone(),
+                            concepts: obs.concepts.clone(),
+                            files_read: obs.files_read.clone(),
+                            files_modified: obs.files_modified.clone(),
+                        };
+                        if let Some((entities, relations)) = self.ai.extract_entities(&extraction_obs).await {
+                            if let Err(e) = crate::search::persist_entities(&self.entities, &obs.id, &entities, &relations) {
+                                tracing::warn!("[open-mem] entity persist failed for {}: {e}", obs.id);
+                            }
+                        }
+                    }
                     let _ = self.pending.mark_completed(&p.id);
                     processed += 1;
                     if !touched_sessions.contains(&p.session_id) { touched_sessions.push(p.session_id.clone()); }
@@ -134,6 +177,60 @@ impl DefaultMemoryEngine {
         }
         for sid in touched_sessions { self.summarize_session(&sid).await; }
         Ok(processed)
+    }
+
+    /// Dedup/conflict decision for a not-yet-created observation.
+    /// Caller treats any Err as "create" (failure never blocks creation).
+    async fn dedup_decision(&self, obs: &Observation) -> Result<DedupOutcome> {
+        let dims = self.config.embedding_dimensions.unwrap_or(512) as usize;
+        let text = crate::search::prepare_observation_text(&obs.title, &obs.narrative, &obs.concepts);
+        let embedding = crate::search::local_embed(&text, dims);
+        let mut similar = self.observations.find_similar(self.proj(), &embedding, obs.typ)?;
+        similar.retain(|(id, _)| id != &obs.id);
+        similar.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let conflict_ai = self.config.conflict_resolution_enabled && self.ai.is_available();
+        if !conflict_ai {
+            // Simple dedup (upstream: findSimilar(0.92, 1) nonempty -> skip).
+            if similar.first().map(|(_, sim)| *sim >= 0.92).unwrap_or(false) {
+                return Ok(DedupOutcome::Skip);
+            }
+            return Ok(DedupOutcome::Create);
+        }
+
+        let band_low = self.config.conflict_similarity_band_low;
+        let band_high = self.config.conflict_similarity_band_high;
+        match conflict_decision(&similar, band_low, band_high) {
+            ConflictDecision::SkipExact(_) => Ok(DedupOutcome::Skip),
+            ConflictDecision::None => Ok(DedupOutcome::Create),
+            ConflictDecision::GrayZone(ids) => {
+                let mut candidates: Vec<ConflictCandidate> = Vec::new();
+                for id in &ids {
+                    if let Ok(Some(o)) = self.observations.get_by_id(id) {
+                        candidates.push(ConflictCandidate {
+                            id: o.id,
+                            title: o.title,
+                            narrative: o.narrative,
+                            concepts: o.concepts,
+                            typ: o.typ.as_str().to_string(),
+                        });
+                    }
+                }
+                if candidates.is_empty() {
+                    return Ok(DedupOutcome::Create);
+                }
+                let eval: Option<ConflictEvaluation> = self.ai.evaluate_conflict(
+                    &obs.title, &obs.narrative, &obs.concepts, obs.typ.as_str(), &candidates,
+                ).await;
+                match eval {
+                    Some(ev) if ev.outcome == "duplicate" => Ok(DedupOutcome::Skip),
+                    Some(ev) if ev.outcome == "update" => {
+                        Ok(DedupOutcome::Supersede(ev.supersedes_id.unwrap_or_default()))
+                    }
+                    _ => Ok(DedupOutcome::Create),
+                }
+            }
+        }
     }
 
     async fn summarize_session(&self, sid: &str) {
@@ -182,7 +279,41 @@ impl DefaultMemoryEngine {
     pub fn get_observation(&self, id: &str) -> Result<Option<Observation>> { self.observations.get_by_id(id) }
 
     pub fn save(&self, input: SaveInput) -> Result<Option<Observation>> {
-        if input.scope.as_deref() == Some("user") { return Ok(None); } // no user DB in Rust core yet
+        let scope = input.scope.as_deref().unwrap_or("project");
+        if scope == "user" {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let user_db_path = PathBuf::from(home).join(".config").join("open-mem").join("user-memory.db");
+            if let Some(parent) = user_db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let user_db = crate::user_memory::UserMemoryDatabase::new(&user_db_path)?;
+            let user_repo = crate::user_memory::UserObservationRepo::new(user_db.db);
+            let dummy_obs = Observation {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: input.session_id.clone(),
+                scope: Some("user".into()),
+                typ: input.typ,
+                title: input.title.clone(),
+                subtitle: String::new(),
+                facts: vec![],
+                narrative: input.narrative.clone(),
+                concepts: input.concepts,
+                files_read: vec![],
+                files_modified: input.files,
+                raw_tool_output: format!("[Manual save] {}", input.narrative),
+                tool_name: "mem-create".into(),
+                created_at: Self::now(),
+                token_count: estimate_tokens(&format!("{} {}", input.title, input.narrative)),
+                discovery_tokens: 0,
+                importance: input.importance.clamp(1,5),
+                revision_of: None,
+                deleted_at: None,
+                superseded_by: None,
+                superseded_at: None,
+            };
+            user_repo.create(&dummy_obs, self.proj())?;
+            return Ok(Some(dummy_obs));
+        }
         self.sessions.get_or_create(&input.session_id, self.proj())?;
         let obs = Observation {
             id: uuid::Uuid::new_v4().to_string(), session_id: input.session_id.clone(), scope: Some("project".into()),
@@ -467,4 +598,77 @@ pub struct TimelineResultJson {
     pub session: Session,
     pub summary: Option<SessionSummary>,
     pub observations: Vec<Observation>,
+}
+
+/// Result of the dedup/conflict pre-check in `process_pending`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DedupOutcome {
+    Create,
+    Skip,
+    Supersede(String),
+}
+
+/// Pure band decision over similarity-sorted (id, sim) pairs.
+/// Mirrors upstream: exact duplicate = sim > bandHigh (strict);
+/// gray zone = [bandLow, bandHigh].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictDecision {
+    None,
+    SkipExact(String),
+    GrayZone(Vec<String>),
+}
+
+pub fn conflict_decision(similar: &[(String, f64)], band_low: f64, band_high: f64) -> ConflictDecision {
+    if let Some((id, _)) = similar.iter().find(|(_, sim)| *sim > band_high) {
+        return ConflictDecision::SkipExact(id.clone());
+    }
+    let gray: Vec<String> = similar
+        .iter()
+        .filter(|(_, sim)| *sim >= band_low && *sim <= band_high)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if gray.is_empty() {
+        ConflictDecision::None
+    } else {
+        ConflictDecision::GrayZone(gray)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_decision_exact_dup_above_band_high_skips() {
+        let similar = vec![("a".to_string(), 0.95), ("b".to_string(), 0.80)];
+        assert_eq!(conflict_decision(&similar, 0.7, 0.92), ConflictDecision::SkipExact("a".into()));
+    }
+
+    #[test]
+    fn conflict_decision_gray_zone_returns_candidates_in_band() {
+        // caller sorts desc by similarity before calling (upstream findSimilar is ordered).
+        let similar = vec![
+            ("d".to_string(), 0.91),
+            ("a".to_string(), 0.85),
+            ("b".to_string(), 0.72),
+            ("c".to_string(), 0.5),
+        ];
+        assert_eq!(
+            conflict_decision(&similar, 0.7, 0.92),
+            ConflictDecision::GrayZone(vec!["d".into(), "a".into(), "b".into()])
+        );
+    }
+
+    #[test]
+    fn conflict_decision_below_band_low_is_none() {
+        let similar = vec![("a".to_string(), 0.69), ("b".to_string(), 0.2)];
+        assert_eq!(conflict_decision(&similar, 0.7, 0.92), ConflictDecision::None);
+    }
+
+    #[test]
+    fn conflict_decision_exact_at_band_high_boundary_is_gray() {
+        // upstream: exactDup requires similarity > bandHigh (strict), gray zone is [low, high].
+        let similar = vec![("a".to_string(), 0.92)];
+        assert_eq!(conflict_decision(&similar, 0.7, 0.92), ConflictDecision::GrayZone(vec!["a".into()]));
+    }
 }
